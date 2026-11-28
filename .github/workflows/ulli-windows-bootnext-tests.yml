@@ -1,0 +1,76 @@
+name: ULLI Windows BootNext Tests
+
+# Manual-only test workflow.
+#
+# This workflow deliberately has NO automatic triggers (no push, pull_request,
+# schedule, release, workflow_run, etc.). It only runs when a maintainer starts it
+# from the Actions UI ("Run workflow") or via `gh workflow run`, on the default
+# branch where this file lives.
+#
+# It runs the existing PowerShell test suite
+# (windows/ulli-windows.boot-readiness-tests.ps1) unchanged on both a Unix and a
+# Windows runner. It is test-only: it builds no packages, creates no tags or
+# releases, and never modifies repository contents.
+on:
+  workflow_dispatch:
+
+# Read-only: this workflow only executes tests.
+permissions:
+  contents: read
+
+# A shared group means two manual runs of this same test workflow do not race each
+# other. cancel-in-progress is false so a second manual request never kills a
+# validation that is already running.
+concurrency:
+  group: ulli-windows-bootnext-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bootnext-tests:
+    name: BootNext tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_UPDATECHECK: 'Off'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The Windows runner compiles windows/fake-bcdedit.cs with the .NET SDK
+      # (Roslyn). net10.0 is the current LTS target used by the generated
+      # temporary SDK project in the test harness. On the Ubuntu runner the Bash
+      # fake is used and the SDK is simply present but unused.
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Preflight environment
+        run: |
+          Write-Host "PowerShell : $($PSVersionTable.PSVersion)"
+          Write-Host "OS         : $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)"
+          Write-Host "Platform   : $([System.Environment]::OSVersion.Platform)"
+          dotnet --version
+          dotnet --list-sdks
+
+      # The test harness resolves both `bcdedit` and `bcdedit.exe` to the fake and
+      # aborts before running any test if either name could reach the host's real
+      # BCDEdit. On Windows it compiles the C# fake to bcdedit.exe and verifies the
+      # artifact exists; on Unix it creates the Bash fake. A failed assertion makes
+      # the suite exit nonzero, which fails this step.
+      - name: Run boot-readiness test suite
+        run: |
+          pwsh -NoLogo -NoProfile -File windows/ulli-windows.boot-readiness-tests.ps1

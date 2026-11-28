@@ -30,6 +30,12 @@ Add-Type -AssemblyName System.Drawing
 # Global variables
 $script:MinPartitionSizeGB = 7
 $script:MinLinuxSizeGB = 20
+# BootNext lifecycle state
+$script:oneTimeBootSucceeded = $false
+$script:firmwareBootNextGuid = $null
+$script:pendingBootNextGuid = $null
+# Entry deletion recovery state (for newly created entries whose rollback deletion failed)
+$script:pendingEntryDeletionGuid = $null
 $script:RefindPlusUrl = "https://github.com/RefindPlusRepo/RefindPlus/releases/download/v0.14.2.AF/x64-RefindPlus_001402-AF.zip"
 $script:RefindPlusFilename = "x64-RefindPlus_001402-AF.zip"
 $script:RefindPlusSha256 = "8e3aae2fd622e5f5632ef57f6cf8b692c14d278416c936da535779d2e4133434"
@@ -870,7 +876,8 @@ function New-UefiBootEntry {
     param(
         [string]$DistroName,
         [string]$DevicePartition,
-        [string]$EfiPath
+        [string]$EfiPath,
+        [switch]$SetAsDefault
     )
     if (-not $PSCmdlet.ShouldProcess("UEFI boot entry", "create UEFI boot entry")) { return }
     try {
@@ -936,29 +943,42 @@ function New-UefiBootEntry {
             return $null
         }
 
-        # Making the entry the firmware default is the only step that changes
-        # where the firmware boots on the next restart. Merely creating an entry
-        # does not make the system boot Linux, so readiness requires this to
-        # succeed and to be verified. The firmware is not guaranteed to honor it.
-        $rDefault = Start-Process "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "default", $newGuid -Wait -PassThru -NoNewWindow
-        if ($rDefault.ExitCode -ne 0) {
-            Write-LogMessage "Failed to set firmware default to $newGuid (exit $($rDefault.ExitCode))" -IsError
-            Start-Process "bcdedit.exe" -ArgumentList "/delete", $newGuid -Wait -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
-            return $null
-        }
-
-        $rOrder = Start-Process "bcdedit.exe" -ArgumentList "/displayorder", $newGuid, "/addlast" -Wait -PassThru -NoNewWindow
+        # Add the new entry to the FIRMWARE display order so it appears in the firmware boot menu.
+        $rOrder = Start-Process "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "displayorder", $newGuid, "/addlast" -Wait -PassThru -NoNewWindow
         if ($rOrder.ExitCode -ne 0) {
-            Write-LogMessage "Warning: failed to add $newGuid to the firmware display order (exit $($rOrder.ExitCode)); it remains the firmware default." -IsError
+            Write-LogMessage "Warning: failed to add $newGuid to the firmware display order (exit $($rOrder.ExitCode))." -IsError
         }
 
-        if (-not (Test-UelliFirmwareDefault -Guid $newGuid)) {
-            Write-LogMessage "Firmware default verification failed for $newGuid; the entry exists but may not be the next boot target." -IsError
+        # Verify the entry appears in the firmware enumeration as a Firmware Application.
+        # Exit code 0 from bcdedit does not guarantee the firmware will honor the entry.
+        # We must confirm the GUID is actually enumerated under 'Firmware Application'.
+        if (-not (Test-UelliEntryInFirmwareEnum -Guid $newGuid)) {
+            Write-LogMessage "Firmware enumeration verification failed for $newGuid; entry not found in 'bcdedit /enum firmware'." -IsError
             Start-Process "bcdedit.exe" -ArgumentList "/delete", $newGuid -Wait -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
             return $null
         }
 
-        Write-LogMessage "UEFI boot entry created and set as the firmware default: $newGuid"
+        # Optionally set as the persistent firmware default.
+        # When $SetAsDefault is false (e.g., for one-time boot), we skip this step.
+        if ($SetAsDefault) {
+            # Making the entry the firmware default changes where the firmware boots on the next restart.
+            # The firmware is not guaranteed to honor it.
+            $rDefault = Start-Process "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "default", $newGuid -Wait -PassThru -NoNewWindow
+            if ($rDefault.ExitCode -ne 0) {
+                Write-LogMessage "Failed to set firmware default to $newGuid (exit $($rDefault.ExitCode))" -IsError
+                Start-Process "bcdedit.exe" -ArgumentList "/delete", $newGuid -Wait -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
+                return $null
+            }
+
+            if (-not (Test-UelliFirmwareDefault -Guid $newGuid)) {
+                Write-LogMessage "Firmware default verification failed for $newGuid; the entry exists but may not be the next boot target." -IsError
+                Start-Process "bcdedit.exe" -ArgumentList "/delete", $newGuid -Wait -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
+                return $null
+            }
+            Write-LogMessage "UEFI boot entry created and set as the firmware default: $newGuid"
+        } else {
+            Write-LogMessage "UEFI boot entry created (not set as persistent default): $newGuid"
+        }
         return $newGuid
     }
     catch {
@@ -966,6 +986,7 @@ function New-UefiBootEntry {
         return $null
     }
 }
+
 
 function Test-UelliFirmwareDefault {
     param([string]$Guid)
@@ -1166,6 +1187,520 @@ function Set-FirmwareDefault {
     }
 }
 
+function Get-UelliFirmwareBootNext {
+    # Invoke bcdedit.exe /enum "{fwbootmgr}" and check the exit code explicitly.
+    # We use Start-Process to capture the exit code reliably.
+    # The bootsequence field lives on the {fwbootmgr} firmware boot manager object,
+    # NOT on {bootmgr} (Windows Boot Manager).
+    # Use unique temporary files per invocation to avoid race conditions.
+    $guid = [Guid]::NewGuid().ToString("N")
+    $outFile = Join-Path $env:TEMP ("bcdedit_enum_fwbootmgr_out_" + $guid + ".txt")
+    $errFile = Join-Path $env:TEMP ("bcdedit_enum_fwbootmgr_err_" + $guid + ".txt")
+
+    try {
+        $process = Start-Process -FilePath "bcdedit.exe" -ArgumentList "/enum", "{fwbootmgr}" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+
+        if ($process.ExitCode -ne 0) {
+            # BCDEdit execution failed - this is a capture failure
+            $err = Get-Content $errFile -ErrorAction SilentlyContinue
+            Write-LogMessage "bcdedit /enum {fwbootmgr} failed with exit code $($process.ExitCode): $err" -IsError
+            return @{ Failed = $true; Error = "Exit code $($process.ExitCode)" }
+        }
+
+        $output = Get-Content $outFile -ErrorAction SilentlyContinue
+    }
+    catch {
+        # Start-Process threw an exception (e.g., bcdedit not found)
+        $errMsg = $_.ToString()
+        Write-LogMessage "bcdedit /enum {fwbootmgr} threw exception: $errMsg" -IsError
+        return @{ Failed = $true; Error = "Exception: $errMsg" }
+    }
+    finally {
+        # Always clean up temporary files, even on error
+        Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
+    }
+
+    if (-not $output) {
+        Write-LogMessage "bcdedit /enum {fwbootmgr} produced no output" -IsError
+        return @{ Failed = $true; Error = "No output" }
+    }
+
+    # Parse line-by-line to handle arbitrary whitespace between property name and value.
+    # Real BCDEdit output uses spaces/tabs between the property name and its value.
+    # Only interpret bootsequence elements that appear INSIDE the {fwbootmgr} object block.
+    # A bootsequence line from another BCD object (e.g., {bootmgr}) must not be counted.
+    $bootNextValue = $null
+    $bootNextCount = 0
+    $foundFwBootMgr = $false
+    $inFwBootMgrBlock = $false
+
+    foreach ($line in $output) {
+        # Track which BCD object block we're in
+        if ($line -match '^identifier\s+(\S+)') {
+            $currentObject = $matches[1]
+            $inFwBootMgrBlock = ($currentObject -eq '{fwbootmgr}')
+            if ($currentObject -eq '{fwbootmgr}') {
+                $foundFwBootMgr = $true
+            }
+        }
+        # Only count bootsequence within the {fwbootmgr} block
+        if ($inFwBootMgrBlock -and $line -match '^bootsequence\s+(.+)$') {
+            $bootNextCount++
+            $candidate = $matches[1].Trim()
+            if ($bootNextValue -eq $null) {
+                $bootNextValue = $candidate
+            }
+        }
+    }
+
+    if (-not $foundFwBootMgr) {
+        Write-LogMessage "bcdedit /enum {fwbootmgr} output does not contain {fwbootmgr} identifier" -IsError
+        return @{ Failed = $true; Error = "Not fwbootmgr object" }
+    }
+
+    if ($bootNextCount -gt 1) {
+        Write-LogMessage "Multiple bootsequence properties found in {fwbootmgr}; refusing ambiguous value" -IsError
+        return @{ Failed = $true; Error = "Duplicate BootNext properties" }
+    }
+
+    if ($bootNextCount -eq 0) {
+        return @{ Failed = $false; BootNext = "" }
+    }
+
+    # Empty or whitespace-only bootsequence value means no BootNext is configured
+    if ([string]::IsNullOrWhiteSpace($bootNextValue)) {
+        return @{ Failed = $false; BootNext = "" }
+    }
+
+    if ($bootNextValue -notmatch '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') {
+        Write-LogMessage "Invalid BootNext identifier in {fwbootmgr}: $bootNextValue" -IsError
+        return @{ Failed = $true; Error = "Invalid BootNext identifier" }
+    }
+
+    return @{ Failed = $false; BootNext = $bootNextValue }
+}
+
+function Set-UelliFirmwareBootNext {
+    param([string]$Guid)
+    # BootNext accepts exactly one firmware entry GUID.
+    # Reject empty, multiple, or malformed identifiers before touching BCDEdit.
+    if ([string]::IsNullOrWhiteSpace($Guid)) {
+        Write-LogMessage "Set-UelliFirmwareBootNext: empty GUID supplied" -IsError
+        return $false
+    }
+
+    # Must be a canonical GUID: {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
+    if ($Guid -notmatch '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') {
+        Write-LogMessage "Set-UelliFirmwareBootNext: invalid GUID format: $Guid" -IsError
+        return $false
+    }
+
+    # Reject well-known identifiers - BootNext refers to a specific firmware boot option
+    $wellKnown = @('{current}', '{default}', '{bootmgr}', '{fwbootmgr}', '{memdiag}', '{resume}',
+        '{legacy}', '{bootloadersettings}', '{emssettings}', '{dbgsettings}', '{hypervisorsettings}',
+        '{globalsettings}', '{bootmanagersettings}', '{fwbootmanager}', '{bootmanager}',
+        '{ntldr}', '{setupldr}', '{bootsector}', '{startup}', '{ramdisk}', '{bootsequence}', '{defaultos}')
+    if ($wellKnown -contains $Guid) {
+        Write-LogMessage "Set-UelliFirmwareBootNext: well-known identifier not valid for BootNext: $Guid" -IsError
+        return $false
+    }
+
+    try {
+        # Correct BCDEdit syntax: bcdedit /set "{fwbootmgr}" bootsequence "{guid}"
+        # This targets the firmware boot manager object, NOT Windows Boot Manager.
+        $process = Start-Process -FilePath "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "bootsequence", $Guid -Wait -PassThru -NoNewWindow
+        if ($process.ExitCode -ne 0) {
+            Write-LogMessage "bcdedit /set {fwbootmgr} bootsequence $Guid returned exit code $($process.ExitCode)" -IsError
+            return $false
+        }
+        # Record cleanup ownership after successful write, before verification
+        $script:pendingBootNextGuid = $Guid
+
+        # Verify the writeback: read {fwbootmgr} again and confirm bootsequence matches
+        $verify = Get-UelliFirmwareBootNext
+        if ($verify.Failed) {
+            Write-LogMessage "Set-UelliFirmwareBootNext: verification read failed - $($verify.Error)" -IsError
+            return $false
+        }
+        if ($verify.BootNext -ine $Guid) {
+            Write-LogMessage "Set-UelliFirmwareBootNext: readback mismatch. Expected $Guid, got $($verify.BootNext)" -IsError
+            return $false
+        }
+
+        # Mark one-time boot as succeeded at the setter level so that
+        # ownership is recorded even if a wrapper throws after this returns.
+        $script:oneTimeBootSucceeded = $true
+        return $true
+    } catch {
+        Write-LogMessage "Failed to set firmware BootNext: $_" -IsError
+        return $false
+    }
+}
+
+function Clear-UelliFirmwareBootNext {
+    param([string]$ExpectedGuid)
+    # ExpectedGuid is mandatory - refuse to clear without knowing what we're clearing.
+    # Validate that it is a canonical firmware entry GUID.
+    if ([string]::IsNullOrWhiteSpace($ExpectedGuid)) {
+        Write-LogMessage "Clear-UelliFirmwareBootNext: ExpectedGuid is required but was not supplied" -IsError
+        return $false
+    }
+    if ($ExpectedGuid -notmatch '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') {
+        Write-LogMessage "Clear-UelliFirmwareBootNext: invalid ExpectedGuid format: $ExpectedGuid" -IsError
+        return $false
+    }
+    # Verify current BootNext matches before clearing.
+    $current = Get-UelliFirmwareBootNext
+    if ($current.Failed) {
+        Write-LogMessage "Clear-UelliFirmwareBootNext: cannot read current BootNext - $($current.Error)" -IsError
+        return $false
+    }
+    # If BootNext is already empty, nothing to clear - success
+    if ([string]::IsNullOrWhiteSpace($current.BootNext)) {
+        return $true
+    }
+    if ($current.BootNext -ine $ExpectedGuid) {
+        Write-LogMessage "Clear-UelliFirmwareBootNext: current BootNext ($($current.BootNext)) does not match expected ($ExpectedGuid); refusing to clear" -IsError
+        return $false
+    }
+
+    try {
+        # Correct BCDEdit syntax: bcdedit /deletevalue "{fwbootmgr}" bootsequence
+        $process = Start-Process -FilePath "bcdedit.exe" -ArgumentList "/deletevalue", "{fwbootmgr}", "bootsequence" -Wait -PassThru -NoNewWindow
+        if ($process.ExitCode -ne 0) {
+            Write-LogMessage "bcdedit /deletevalue {fwbootmgr} bootsequence returned exit code $($process.ExitCode)" -IsError
+            return $false
+        }
+
+        # Verify the value is gone after clearing
+        $verify = Get-UelliFirmwareBootNext
+        if ($verify.Failed) {
+            Write-LogMessage "Clear-UelliFirmwareBootNext: verification read failed - $($verify.Error)" -IsError
+            return $false
+        }
+        if (-not [string]::IsNullOrWhiteSpace($verify.BootNext)) {
+            Write-LogMessage "Clear-UelliFirmwareBootNext: BootNext still present after clear: $($verify.BootNext)" -IsError
+            return $false
+        }
+
+        return $true
+    } catch {
+        Write-LogMessage "Failed to clear firmware BootNext: $_" -IsError
+        return $false
+    }
+}
+
+function Reset-UelliFirmwareBootNextState {
+    <#
+    .SYNOPSIS
+    Resets ULLI's own firmware BootNext configuration.
+    .DESCRIPTION
+    This helper performs the complete cleanup lifecycle for firmware BootNext:
+    1. Determines the target GUID from confirmed or pending ownership
+    2. Clears it ONLY if it still matches the GUID ULLI configured
+    3. Logs all operations and failures accurately
+    4. Does NOT modify the persistent firmware default or BootOrder
+    5. Does NOT restore any previous BootNext - ULLI never overwrites existing values
+    6. Resets the script-level lifecycle state only when cleanup succeeds
+
+    .OUTPUTS
+    [bool] True if all operations succeeded, false if any operation failed.
+    #>
+    [OutputType([bool])]
+    param()
+
+    # Determine the target GUID for cleanup.
+    # Confirmed ownership ($script:firmwareBootNextGuid) takes precedence.
+    # Pending ownership ($script:pendingBootNextGuid) is used when confirmed is absent.
+    # If both are present and different, fail closed.
+    $confirmedGuid = $script:firmwareBootNextGuid
+    $pendingGuid = $script:pendingBootNextGuid
+
+    if (-not $script:oneTimeBootSucceeded -and [string]::IsNullOrWhiteSpace($confirmedGuid) -and [string]::IsNullOrWhiteSpace($pendingGuid)) {
+        Write-LogMessage "Firmware BootNext was not configured by ULLI; no cleanup needed."
+        return $true
+    }
+
+    # Fail closed if both are present but different
+    if (-not [string]::IsNullOrWhiteSpace($confirmedGuid) -and -not [string]::IsNullOrWhiteSpace($pendingGuid) -and $confirmedGuid -ne $pendingGuid) {
+        Write-LogMessage "Confirmed and pending BootNext GUIDs differ; refusing to clean up to avoid deleting the wrong entry." -IsError
+        return $false
+    }
+
+    # Select the target GUID
+    if (-not [string]::IsNullOrWhiteSpace($confirmedGuid)) {
+        $targetGuid = $confirmedGuid
+    } elseif (-not [string]::IsNullOrWhiteSpace($pendingGuid)) {
+        $targetGuid = $pendingGuid
+    } else {
+        Write-LogMessage "No tracked BootNext GUID; cannot safely clean up." -IsError
+        # Preserve lifecycle flag: ownership inconsistency requires manual recovery
+        return $false
+    }
+
+    $overallOk = $true
+
+    Write-LogMessage "Cleaning up ULLI's firmware BootNext ($targetGuid)..."
+    $clearOk = Clear-UelliFirmwareBootNext -ExpectedGuid $targetGuid
+    if (-not $clearOk) {
+        Write-LogMessage "Failed to clear firmware BootNext" -IsError
+        $overallOk = $false
+    }
+
+    # Only reset lifecycle state if all operations succeeded
+    if ($overallOk) {
+        $script:oneTimeBootSucceeded = $false
+        $script:firmwareBootNextGuid = $null
+        $script:pendingBootNextGuid = $null
+    } else {
+        Write-LogMessage "Cleanup completed with errors; lifecycle state preserved for manual recovery" -IsError
+    }
+
+    return $overallOk
+}
+
+function Test-UelliEntryInFirmwareEnum {
+    param([string]$Guid)
+    try {
+        $lines = bcdedit /enum firmware 2>&1
+    } catch {
+        return $false
+    }
+
+    # Parse output into individual Firmware Application blocks
+    $blocks = @()
+    $currentBlock = @()
+    foreach ($line in $lines) {
+        if ($line -match '^Firmware Application \(') {
+            if ($currentBlock.Count -gt 0) {
+                $blocks += ($currentBlock -join "`n")
+            }
+            $currentBlock = @($line)
+        } elseif ($currentBlock.Count -gt 0) {
+            $currentBlock += $line
+        }
+    }
+    if ($currentBlock.Count -gt 0) {
+        $blocks += ($currentBlock -join "`n")
+    }
+
+    # Check each block for the identifier
+    foreach ($block in $blocks) {
+        if ($block -match 'identifier\s+' + [regex]::Escape($Guid)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Resolve-UelliPendingEntryDeletion {
+    <#
+    .SYNOPSIS
+    Resolves a pending firmware entry deletion that was left over from a previous failed rollback.
+    .DESCRIPTION
+    This helper performs safe recovery deletion of a firmware entry that was created by ULLI
+    but whose rollback deletion failed or could not be safely completed.
+    It only deletes the entry if:
+    1. The pending deletion GUID is valid and tracked
+    2. Firmware enumeration succeeds
+    3. The entry is not currently referenced by BootNext
+    4. The entry actually exists in firmware enumeration
+    .OUTPUTS
+    [bool] True if no pending deletion or deletion succeeded, false if recovery failed.
+    #>
+    [OutputType([bool])]
+    param()
+
+    $pendingGuid = $script:pendingEntryDeletionGuid
+    if ([string]::IsNullOrWhiteSpace($pendingGuid)) {
+        # No pending deletion - nothing to do
+        return $true
+    }
+
+    if ($pendingGuid -notmatch '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') {
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: invalid pending deletion GUID format: $pendingGuid" -IsError
+        return $false
+    }
+
+    # Enumerate current firmware BootNext
+    $bootNextRead = Get-UelliFirmwareBootNext
+    if ($bootNextRead.Failed) {
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: firmware BootNext enumeration failed; aborting recovery" -IsError
+        return $false
+    }
+
+    # If BootNext equals the pending deletion GUID, clear it first
+    if (-not [string]::IsNullOrWhiteSpace($bootNextRead.BootNext) -and $bootNextRead.BootNext -eq $pendingGuid) {
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: BootNext references pending deletion entry ($pendingGuid); clearing BootNext first" -IsError
+        $clearOk = Clear-UelliFirmwareBootNext -ExpectedGuid $pendingGuid
+        if (-not $clearOk) {
+            Write-LogMessage "Resolve-UelliPendingEntryDeletion: failed to clear BootNext for pending deletion entry" -IsError
+            return $false
+        }
+        # Verify BootNext is empty
+        $verifyRead = Get-UelliFirmwareBootNext
+        if ($verifyRead.Failed -or -not [string]::IsNullOrWhiteSpace($verifyRead.BootNext)) {
+            Write-LogMessage "Resolve-UelliPendingEntryDeletion: BootNext still not empty after clear" -IsError
+            return $false
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($bootNextRead.BootNext)) {
+        # Different BootNext present - fail closed
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: different BootNext ($($bootNextRead.BootNext)) present; failing closed" -IsError
+        return $false
+    }
+    # Else BootNext is empty - continue
+
+    # Verify the entry exists in firmware enumeration
+    $entryExists = Test-UelliEntryInFirmwareEnum -Guid $pendingGuid
+    if (-not $entryExists) {
+        # Entry already absent - retire pending deletion state
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: entry $pendingGuid already absent; retiring pending deletion state"
+        $script:pendingEntryDeletionGuid = $null
+        return $true
+    }
+
+    # Entry exists and is safely unreferenced - delete it
+    Write-LogMessage "Resolve-UelliPendingEntryDeletion: deleting pending entry $pendingGuid"
+    $delProcess = Start-Process "bcdedit.exe" -ArgumentList "/delete", $pendingGuid -Wait -PassThru -NoNewWindow
+    if ($delProcess.ExitCode -ne 0) {
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: bcdedit /delete failed for $pendingGuid (exit $($delProcess.ExitCode))" -IsError
+        return $false
+    }
+
+    # Re-enumerate and confirm absence
+    $verifyExists = Test-UelliEntryInFirmwareEnum -Guid $pendingGuid
+    if ($verifyExists) {
+        Write-LogMessage "Resolve-UelliPendingEntryDeletion: entry $pendingGuid still exists after delete" -IsError
+        return $false
+    }
+
+    # Successfully deleted - clear pending state
+    $script:pendingEntryDeletionGuid = $null
+    Write-LogMessage "Resolve-UelliPendingEntryDeletion: entry $pendingGuid successfully recovered and deleted"
+    return $true
+}
+
+function Register-UelliPendingEntryDeletion {
+    <#
+    .SYNOPSIS
+    Records a firmware entry created by ULLI that still requires verified rollback deletion.
+    .DESCRIPTION
+    The script-level pending deletion slot holds AT MOST ONE unresolved GUID. This helper
+    enforces that single-pending-entry invariant:
+    1. An empty slot is filled with the supplied GUID.
+    2. A slot that already holds the SAME GUID is accepted (idempotent re-registration).
+    3. A slot that holds a DIFFERENT GUID is never overwritten - the existing unresolved
+       GUID keeps its recovery metadata and the caller is told the registration failed.
+
+    Overwriting a different unresolved GUID would silently discard the ownership record of
+    an entry that still needs deletion, making that entry unrecoverable.
+    .OUTPUTS
+    [bool] True if the slot now holds the supplied GUID, false if the registration was refused.
+    #>
+    [OutputType([bool])]
+    param([string]$Guid)
+
+    if ([string]::IsNullOrWhiteSpace($Guid)) {
+        Write-LogMessage "Register-UelliPendingEntryDeletion: no GUID supplied" -IsError
+        return $false
+    }
+    if ($Guid -notmatch '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$') {
+        Write-LogMessage "Register-UelliPendingEntryDeletion: invalid GUID format: $Guid" -IsError
+        return $false
+    }
+
+    $existing = $script:pendingEntryDeletionGuid
+    if (-not [string]::IsNullOrWhiteSpace($existing) -and $existing -ne $Guid) {
+        Write-LogMessage "Register-UelliPendingEntryDeletion: a different pending deletion GUID ($existing) is already unresolved; refusing to overwrite it with $Guid" -IsError
+        return $false
+    }
+
+    $script:pendingEntryDeletionGuid = $Guid
+    return $true
+}
+
+function Clear-UelliPendingEntryDeletion {
+    <#
+    .SYNOPSIS
+    Retires the pending entry-deletion slot for a GUID that is no longer pending.
+    .DESCRIPTION
+    Only clears the slot when it is empty or already holds the supplied GUID, so a
+    successful install or an unrelated BootNext reset can never erase the recovery
+    metadata of a different unresolved entry.
+    .OUTPUTS
+    [bool] True if the slot is clear for the supplied GUID, false if a different GUID is pending.
+    #>
+    [OutputType([bool])]
+    param([string]$Guid)
+
+    $existing = $script:pendingEntryDeletionGuid
+    if ([string]::IsNullOrWhiteSpace($existing)) {
+        return $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Guid) -and $existing -ne $Guid) {
+        Write-LogMessage "Clear-UelliPendingEntryDeletion: pending deletion GUID ($existing) differs from $Guid; leaving it untouched" -IsError
+        return $false
+    }
+    $script:pendingEntryDeletionGuid = $null
+    return $true
+}
+
+function Invoke-UelliBootOutcomeRecovery {
+    <#
+    .SYNOPSIS
+    Performs ULLI's firmware recovery after an unsuccessful boot configuration result.
+    .DESCRIPTION
+    Start-Installation calls this helper whenever the boot configuration did not reach a
+    verified-ready state - both when Configure-UelliBootEntry returned an unsuccessful
+    result without throwing, and when the installation failed outright.
+
+    Cleanup eligibility is driven by the tracked ownership state, NOT by the success flag:
+    1. Reset-UelliFirmwareBootNextState runs when a pending or confirmed BootNext GUID is
+       tracked, or when the lifecycle flag claims a success without any ownership GUID
+       (an inconsistent state that must be reported rather than silently ignored).
+    2. Resolve-UelliPendingEntryDeletion runs when a firmware entry created by ULLI still
+       needs verified rollback deletion.
+    Both recoveries are independent: a failure in one never clears the other's metadata.
+
+    A successful one-time boot configuration is deliberately NOT cleaned up here - the
+    BootNext value is meant to survive until the next restart.
+    .OUTPUTS
+    [bool] True when every attempted recovery succeeded, false when any recovery failed.
+    #>
+    [OutputType([bool])]
+    param(
+        # True when the caller requested a one-time BootNext configuration.
+        [bool]$OneTimeBootRequested = $false
+    )
+
+    $overallOk = $true
+    $hasBootNextOwnership = (-not [string]::IsNullOrWhiteSpace($script:pendingBootNextGuid)) -or
+                             (-not [string]::IsNullOrWhiteSpace($script:firmwareBootNextGuid))
+
+    if ($hasBootNextOwnership -or $script:oneTimeBootSucceeded) {
+        Write-LogMessage "Unsuccessful boot configuration detected; attempting firmware BootNext cleanup."
+        $cleanupOk = Reset-UelliFirmwareBootNextState
+        if (-not $cleanupOk) {
+            Write-LogMessage "Firmware BootNext cleanup after unsuccessful boot configuration completed with errors" -IsError
+            $overallOk = $false
+        }
+    }
+    elseif ($OneTimeBootRequested) {
+        Write-LogMessage "Unsuccessful one-time boot configuration left no tracked BootNext ownership; no BootNext cleanup is required."
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($script:pendingEntryDeletionGuid)) {
+        Write-LogMessage "Unsuccessful boot configuration left a pending firmware entry deletion; attempting recovery."
+        $entryRecoveryOk = Resolve-UelliPendingEntryDeletion
+        if (-not $entryRecoveryOk) {
+            Write-LogMessage "Pending entry deletion recovery after unsuccessful boot configuration failed" -IsError
+            $overallOk = $false
+        }
+    }
+
+    return $overallOk
+}
+
 function Configure-UelliBootEntry {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1175,19 +1710,125 @@ function Configure-UelliBootEntry {
         [switch]$UseRefind,
         [string]$RefindDriveLetter,
         [string]$RefindEfiPath = "\EFI\refindplus\x64_RefindPlus_REL.efi",
+        [switch]$OneTimeBoot,
         # Injectable dependencies (defaults use the real Windows commands above).
         [scriptblock]$NewUefiBootEntry = $null,
         [scriptblock]$GetFirmwareEntries = $null,
-        [scriptblock]$SetFirmwareDefault = $null
+        [scriptblock]$SetFirmwareDefault = $null,
+        [scriptblock]$SetFirmwareBootNext = $null,
+        [scriptblock]$GetFirmwareDefault = $null,
+        [scriptblock]$GetFirmwareBootNext = $null
     )
     if (-not $PSCmdlet.ShouldProcess("UEFI boot entry", "configure UEFI boot entry")) { return }
     $script:uefiBootReady = $false
     $useRefindLocal = [bool]$UseRefind
+    $previousDefault = $null
+    $previousBootSequence = $null
+    # Track entry creation ownership independently from BootNext ownership
+    $entryCreatedByUlli = $false
+    $createdEntryGuid = $null
+
+    # Recovery preflight: reconcile in-memory ownership with actual firmware state
+    # before discarding any tracked GUIDs. This prevents losing track of a BootNext
+    # that the firmware still honors.
+    # First, resolve any pending entry deletion from a previous failed rollback.
+    if ($script:pendingEntryDeletionGuid) {
+        $recoveryOk = Resolve-UelliPendingEntryDeletion
+        if (-not $recoveryOk) {
+            Write-LogMessage "Pending entry deletion recovery failed; aborting new operation" -IsError
+            return [PSCustomObject]@{
+                Ready                    = $false
+                UseRefind                = $false
+                PreviousDefault          = $null
+                OneTimeBoot              = [bool]$OneTimeBoot
+                OneTimeBootSucceeded     = $false
+                BootNextGuid             = $script:firmwareBootNextGuid
+            }
+        }
+    }
+    # Now reconcile BootNext ownership
+    if ($OneTimeBoot -and (-not [string]::IsNullOrWhiteSpace($script:firmwareBootNextGuid) -or -not [string]::IsNullOrWhiteSpace($script:pendingBootNextGuid))) {
+        $recoveryRead = & $GetFirmwareBootNext
+        if ($recoveryRead.Failed) {
+            # Firmware enumeration failed - abort before destroying ownership state
+            Write-LogMessage "Firmware BootNext enumeration failed during recovery preflight; preserving ownership state." -IsError
+            return [PSCustomObject]@{
+                Ready                    = $false
+                UseRefind                = $false
+                PreviousDefault          = $null
+                OneTimeBoot              = [bool]$OneTimeBoot
+                OneTimeBootSucceeded     = $false
+                BootNextGuid             = $script:firmwareBootNextGuid
+            }
+        }
+        $firmwareBootNext = $recoveryRead.BootNext
+        $confirmedGuid = $script:firmwareBootNextGuid
+        $pendingGuid = $script:pendingBootNextGuid
+
+        # Case E: Pending and confirmed disagree - fail closed
+        if (-not [string]::IsNullOrWhiteSpace($confirmedGuid) -and -not [string]::IsNullOrWhiteSpace($pendingGuid) -and $confirmedGuid -ne $pendingGuid) {
+            Write-LogMessage "Pending and confirmed BootNext GUIDs differ during recovery preflight; failing closed." -IsError
+            return [PSCustomObject]@{
+                Ready                    = $false
+                UseRefind                = $false
+                PreviousDefault          = $null
+                OneTimeBoot              = [bool]$OneTimeBoot
+                OneTimeBootSucceeded     = $false
+                BootNextGuid             = $confirmedGuid
+            }
+        }
+
+        # Determine authoritative GUID
+        $authoritativeGuid = $confirmedGuid
+        if ([string]::IsNullOrWhiteSpace($authoritativeGuid)) {
+            $authoritativeGuid = $pendingGuid
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($authoritativeGuid)) {
+            if (-not [string]::IsNullOrWhiteSpace($firmwareBootNext)) {
+                if ($firmwareBootNext -eq $authoritativeGuid) {
+                    # Case A: Firmware still contains our GUID - require cleanup first
+                    Write-LogMessage "Firmware still contains tracked BootNext GUID ($authoritativeGuid); aborting to require explicit cleanup first." -IsError
+                    return [PSCustomObject]@{
+                        Ready                    = $false
+                        UseRefind                = $false
+                        PreviousDefault          = $null
+                        OneTimeBoot              = [bool]$OneTimeBoot
+                        OneTimeBootSucceeded     = $false
+                        BootNextGuid             = $authoritativeGuid
+                    }
+                } else {
+                    # Case C: Firmware contains different GUID - fail closed
+                    Write-LogMessage "Firmware contains different BootNext GUID ($firmwareBootNext); failing closed to avoid overwriting." -IsError
+                    return [PSCustomObject]@{
+                        Ready                    = $false
+                        UseRefind                = $false
+                        PreviousDefault          = $null
+                        OneTimeBoot              = [bool]$OneTimeBoot
+                        OneTimeBootSucceeded     = $false
+                        BootNextGuid             = $authoritativeGuid
+                    }
+                }
+            } else {
+                # Case B: Firmware BootNext is empty - safe to retire stale ownership
+                Write-LogMessage "Firmware BootNext is empty; retiring stale ownership state."
+                $script:firmwareBootNextGuid = $null
+                $script:pendingBootNextGuid = $null
+                $script:oneTimeBootSucceeded = $false
+            }
+        }
+    }
+
+    # Do NOT unconditionally destroy tracked ownership state here.
+    # It will be managed explicitly in each code path.
+    $bootNextCaptureFailed = $false
+    $entryCreatedByUlli = $false
+    $createdEntryGuid = $null
 
     if (-not $NewUefiBootEntry) {
         $NewUefiBootEntry = {
-            param($d, $dp, $ep)
-            New-UefiBootEntry -DistroName $d -DevicePartition $dp -EfiPath $ep
+            param($d, $dp, $ep, [switch]$SetAsDefault)
+            New-UefiBootEntry -DistroName $d -DevicePartition $dp -EfiPath $ep -SetAsDefault:$SetAsDefault
         }
     }
     if (-not $GetFirmwareEntries) {
@@ -1196,15 +1837,138 @@ function Configure-UelliBootEntry {
     if (-not $SetFirmwareDefault) {
         $SetFirmwareDefault = { param($g) Set-FirmwareDefault -Guid $g }
     }
+    if (-not $SetFirmwareBootNext) {
+        $SetFirmwareBootNext = { param($g) Set-UelliFirmwareBootNext -Guid $g }
+    }
+    if (-not $GetFirmwareDefault) {
+        $GetFirmwareDefault = { Get-UelliFirmwareDefault }
+    }
+    if (-not $GetFirmwareBootNext) {
+        $GetFirmwareBootNext = { Get-UelliFirmwareBootNext }
+    }
+
+    # For one-time boot, save the current firmware default.
+    # Check for an existing BootNext on {fwbootmgr} - if one exists, we must not
+    # overwrite it (fail-safe policy).
+    $previousBootSequence = $null
+    $bootNextCaptureFailed = $false
+    if ($OneTimeBoot) {
+        $previousDefault = & $GetFirmwareDefault
+        if ($previousDefault) {
+            Write-LogMessage "Saved previous firmware default: $previousDefault"
+        }
+        $bootNextResult = & $GetFirmwareBootNext
+        if ($bootNextResult.Failed) {
+            Write-LogMessage "Failed to capture existing firmware BootNext; will not modify BootNext" -IsError
+            $bootNextCaptureFailed = $true
+        } elseif (-not [string]::IsNullOrWhiteSpace($bootNextResult.BootNext)) {
+            # A BootNext already exists - refuse to overwrite it.
+            Write-LogMessage "Existing firmware BootNext detected: $($bootNextResult.BootNext). ULLI will not overwrite it." -IsError
+            Write-LogMessage "Automatic one-time boot cannot be configured until the existing firmware boot request is resolved." -IsError
+            $bootNextCaptureFailed = $true
+        } else {
+            Write-LogMessage "No existing firmware BootNext found"
+        }
+    }
+
+    # If BootNext enumeration failed or an existing BootNext is detected,
+    # abort before creating any firmware entries.
+    if ($OneTimeBoot -and $bootNextCaptureFailed) {
+        return [PSCustomObject]@{
+            Ready                    = $false
+            UseRefind                = $false
+            PreviousDefault          = $null
+            OneTimeBoot              = [bool]$OneTimeBoot
+            OneTimeBootSucceeded     = $false
+            BootNextGuid             = $null
+        }
+    }
 
     if ($UseRefind -and $RefindDriveLetter) {
         Write-LogMessage "Creating UEFI boot entry for RefindPlus..."
-        $guid = & $NewUefiBootEntry "RefindPlus - ULLI" "${RefindDriveLetter}:" $RefindEfiPath
+        $setAsDefault = -not $OneTimeBoot
+        $guid = & $NewUefiBootEntry "RefindPlus - ULLI" "${RefindDriveLetter}:" $RefindEfiPath -SetAsDefault:$setAsDefault
+        # Track entry creation ownership locally for this operation
+        $createdEntryGuid = $guid
         if ($guid) {
-            Write-LogMessage "RefindPlus UEFI boot entry created and set as the firmware default: $guid"
-            $script:uefiBootReady = $true
+            if ($OneTimeBoot) {
+                if ($bootNextCaptureFailed) {
+                    Write-LogMessage "Skipping firmware BootNext set because previous BootNext capture failed" -IsError
+                } else {
+                    $ok = & $SetFirmwareBootNext $guid
+                    if ($ok) {
+                        # Promote pending BootNext ownership to confirmed
+                        $pending = $script:pendingBootNextGuid
+                        if (-not [string]::IsNullOrWhiteSpace($pending)) {
+                            $script:firmwareBootNextGuid = $pending
+                            $script:pendingBootNextGuid = $null
+                        }
+                        $script:uefiBootReady = $true
+                        $script:oneTimeBootSucceeded = $true
+                        Write-LogMessage "RefindPlus UEFI boot entry created and set as firmware BootNext target: $guid"
+                    } else {
+                        # BootNext set failed (write or verification); rollback the created entry
+                        Write-LogMessage "Rolling back RefindPlus boot entry $guid after BootNext failure" -IsError
+                        $rollbackOk = $true
+                        # Check current BootNext state
+                        $existingBootNextRead = & $GetFirmwareBootNext
+                        if (-not $existingBootNextRead.Failed) {
+                            if (-not [string]::IsNullOrWhiteSpace($existingBootNextRead.BootNext) -and $existingBootNextRead.BootNext -eq $guid) {
+                                # Our BootNext is set; clear it
+                                $clearOk = Clear-UelliFirmwareBootNext -ExpectedGuid $guid
+                                if (-not $clearOk) {
+                                    Write-LogMessage "Failed to clear BootNext for RefindPlus entry $guid; preserving entry" -IsError
+                                    $rollbackOk = $false
+                                }
+                            } elseif (-not [string]::IsNullOrWhiteSpace($existingBootNextRead.BootNext)) {
+                                # Different BootNext present; preserve it and fail closed
+                                Write-LogMessage "Different BootNext ($($existingBootNextRead.BootNext)) present; preserving RefindPlus entry $guid" -IsError
+                                $rollbackOk = $false
+                            }
+                            # Else BootNext is empty; no need to clear
+                        } else {
+                            Write-LogMessage "Firmware enumeration failed during rollback; preserving RefindPlus entry $guid" -IsError
+                            $rollbackOk = $false
+                        }
+                        # Only delete entry if rollback is safe
+                        if ($rollbackOk) {
+                            $delProcess = Start-Process "bcdedit.exe" -ArgumentList "/delete", $guid -Wait -PassThru -NoNewWindow
+                            if ($delProcess.ExitCode -eq 0) {
+                                # Verify deletion
+                                $verifyEntries = & $GetFirmwareEntries
+                                $stillExists = $verifyEntries | Where-Object { $_.ID -eq $guid }
+                                if (-not $stillExists) {
+                                    Write-LogMessage "RefindPlus entry $guid rolled back successfully" -IsError
+                                } else {
+                                    Write-LogMessage "RefindPlus entry $guid still exists after delete; rollback incomplete" -IsError
+                                    $rollbackOk = $false
+                                }
+                            } else {
+                                Write-LogMessage "bcdedit /delete failed for RefindPlus entry $guid (exit $($delProcess.ExitCode)); preserving entry" -IsError
+                                $rollbackOk = $false
+                            }
+                        }
+                        if ($rollbackOk) {
+                            $script:firmwareBootNextGuid = $null
+                            $script:pendingBootNextGuid = $null
+                            $script:oneTimeBootSucceeded = $false
+                            Clear-UelliPendingEntryDeletion -Guid $guid | Out-Null
+                        } else {
+                            # Rollback failed - mark entry as needing recovery deletion.
+                            # Register refuses to overwrite a different unresolved GUID so
+                            # the ownership record of an earlier entry is never discarded.
+                            if (-not (Register-UelliPendingEntryDeletion -Guid $guid)) {
+                                Write-LogMessage "Could not record pending deletion ownership for RefindPlus entry $guid; recovery metadata for that entry was not stored" -IsError
+                            }
+                        }
+                    }
+                }
+            } else {
+                Write-LogMessage "RefindPlus UEFI boot entry created and set as the firmware default: $guid"
+                $script:uefiBootReady = $true
+                Clear-UelliPendingEntryDeletion -Guid $guid | Out-Null
+            }
         } else {
-            Write-LogMessage "Could not create RefindPlus boot entry automatically; falling back to standard UEFI boot entry." -IsError
             $useRefindLocal = $false
         }
     }
@@ -1213,19 +1977,159 @@ function Configure-UelliBootEntry {
         $entries = & $GetFirmwareEntries
         $target = Select-UelliExistingBootEntry -BootEntries $entries -DistroName $DistroName -BootDriveLetter $BootDriveLetter -EfiPath $EfiPath
         if ($target) {
-            $ok = & $SetFirmwareDefault $target.ID
-            if ($ok) {
-                Write-LogMessage "UEFI boot default set to existing entry: $($target.Description)"
-                $script:uefiBootReady = $true
+            if ($OneTimeBoot) {
+                if ($bootNextCaptureFailed) {
+                    Write-LogMessage "Skipping firmware BootNext set because previous BootNext capture failed" -IsError
+                } else {
+                    $ok = & $SetFirmwareBootNext $target.ID
+                    # Ownership semantics:
+                    #   pending   - the write may have occurred, but successful
+                    #                verification and/or cleanup is unresolved.
+                    #   confirmed - the exact expected GUID was read back.
+                    # Promotion to confirmed ownership therefore happens ONLY on a
+                    # successful verification. A failed verification keeps the GUID
+                    # as pending so it can still be cleaned up safely.
+                    $pending = $script:pendingBootNextGuid
+                    if (-not [string]::IsNullOrWhiteSpace($pending)) {
+                        if ($ok) {
+                            # Exact successful readback: promote pending -> confirmed.
+                            $script:firmwareBootNextGuid = $pending
+                            $script:pendingBootNextGuid = $null
+                            $script:uefiBootReady = $true
+                            $script:oneTimeBootSucceeded = $true
+                            Write-LogMessage "UEFI firmware BootNext set to existing entry: $($target.Description)"
+                        } else {
+                            # Verification failed. Do NOT promote to confirmed ownership
+                            # and do NOT report a successful configuration.
+                            Write-LogMessage "UEFI firmware BootNext write to existing entry $($target.Description) could not be verified; ownership remains pending for cleanup" -IsError
+                            Write-LogMessage "Rolling back BootNext for existing entry $($target.ID) after verification failure" -IsError
+                            $existingBootNextRead = & $GetFirmwareBootNext
+                            if (-not $existingBootNextRead.Failed) {
+                                if (-not [string]::IsNullOrWhiteSpace($existingBootNextRead.BootNext) -and $existingBootNextRead.BootNext -eq $target.ID) {
+                                    # Clear only the matching BootNext value.
+                                    $clearOk = Clear-UelliFirmwareBootNext -ExpectedGuid $target.ID
+                                    if ($clearOk) {
+                                        Write-LogMessage "BootNext cleared for existing entry $($target.ID)" -IsError
+                                        # Retire the pending ownership only after the clear was
+                                        # verified (Clear-UelliFirmwareBootNext verifies an
+                                        # empty readback before returning true).
+                                        $script:firmwareBootNextGuid = $null
+                                        $script:pendingBootNextGuid = $null
+                                        $script:oneTimeBootSucceeded = $false
+                                    } else {
+                                        Write-LogMessage "Failed to clear BootNext for existing entry $($target.ID); pending ownership retained for recovery" -IsError
+                                    }
+                                } elseif (-not [string]::IsNullOrWhiteSpace($existingBootNextRead.BootNext)) {
+                                    # A different BootNext is present - preserve it and the
+                                    # pending ownership so nothing is deleted blindly.
+                                    Write-LogMessage "Different BootNext ($($existingBootNextRead.BootNext)) present; not clearing; pending ownership retained" -IsError
+                                } else {
+                                    # BootNext is already empty - there is nothing left to
+                                    # remove, so the stale pending ownership can be retired.
+                                    Write-LogMessage "BootNext is already empty; retiring stale pending ownership for existing entry $($target.ID)" -IsError
+                                    $script:firmwareBootNextGuid = $null
+                                    $script:pendingBootNextGuid = $null
+                                    $script:oneTimeBootSucceeded = $false
+                                }
+                            } else {
+                                Write-LogMessage "Firmware enumeration failed during existing-entry rollback; pending ownership retained for recovery" -IsError
+                            }
+                        }
+                    }
+                }
             } else {
-                Write-LogMessage "Failed to set firmware default to existing entry $($target.ID)" -IsError
+                $ok = & $SetFirmwareDefault $target.ID
+                if ($ok) {
+                    Write-LogMessage "UEFI boot default set to existing entry: $($target.Description)"
+                    $script:uefiBootReady = $true
+                } else {
+                    Write-LogMessage "Failed to set firmware default to existing entry $($target.ID)" -IsError
+                }
             }
         } else {
             Write-LogMessage "No reliable existing boot entry for '$DistroName'; creating a new UEFI firmware boot entry..."
-            $guid = & $NewUefiBootEntry $DistroName "${BootDriveLetter}:" $EfiPath
+            $setAsDefault = -not $OneTimeBoot
+            $guid = & $NewUefiBootEntry $DistroName "${BootDriveLetter}:" $EfiPath -SetAsDefault:$setAsDefault
+            # Track entry creation ownership locally for this operation
+            $createdEntryGuid = $guid
             if ($guid) {
-                Write-LogMessage "New UEFI boot entry created and set as the firmware default: $guid"
-                $script:uefiBootReady = $true
+                if ($OneTimeBoot) {
+                    if ($bootNextCaptureFailed) {
+                        Write-LogMessage "Skipping firmware BootNext set because previous BootNext capture failed" -IsError
+                    } else {
+                        $ok = & $SetFirmwareBootNext $guid
+                        if ($ok) {
+                            # Promote pending BootNext ownership to confirmed
+                            $pending = $script:pendingBootNextGuid
+                            if (-not [string]::IsNullOrWhiteSpace($pending)) {
+                                $script:firmwareBootNextGuid = $pending
+                                $script:pendingBootNextGuid = $null
+                            }
+                            $script:uefiBootReady = $true
+                            $script:oneTimeBootSucceeded = $true
+                            Write-LogMessage "New UEFI boot entry created and set as firmware BootNext target: $guid"
+                        } else {
+                            # BootNext set failed (write or verification); rollback the created entry
+                            Write-LogMessage "Rolling back UEFI boot entry $guid after BootNext failure" -IsError
+                            $rollbackOk = $true
+                            # Check current BootNext state
+                            $existingBootNextRead = & $GetFirmwareBootNext
+                            if (-not $existingBootNextRead.Failed) {
+                                if (-not [string]::IsNullOrWhiteSpace($existingBootNextRead.BootNext) -and $existingBootNextRead.BootNext -eq $guid) {
+                                    # Our BootNext is set; clear it
+                                    $clearOk = Clear-UelliFirmwareBootNext -ExpectedGuid $guid
+                                    if (-not $clearOk) {
+                                        Write-LogMessage "Failed to clear BootNext for UEFI boot entry $guid; preserving entry" -IsError
+                                        $rollbackOk = $false
+                                    }
+                                } elseif (-not [string]::IsNullOrWhiteSpace($existingBootNextRead.BootNext)) {
+                                    # Different BootNext present; preserve it and fail closed
+                                    Write-LogMessage "Different BootNext ($($existingBootNextRead.BootNext)) present; preserving UEFI boot entry $guid" -IsError
+                                    $rollbackOk = $false
+                                }
+                                # Else BootNext is empty; no need to clear
+                            } else {
+                                Write-LogMessage "Firmware enumeration failed during rollback; preserving UEFI boot entry $guid" -IsError
+                                $rollbackOk = $false
+                            }
+                            # Only delete entry if rollback is safe
+                            if ($rollbackOk) {
+                                $delProcess = Start-Process "bcdedit.exe" -ArgumentList "/delete", $guid -Wait -PassThru -NoNewWindow
+                                if ($delProcess.ExitCode -eq 0) {
+                                    # Verify deletion
+                                    $verifyEntries = & $GetFirmwareEntries
+                                    $stillExists = $verifyEntries | Where-Object { $_.ID -eq $guid }
+                                    if (-not $stillExists) {
+                                        Write-LogMessage "UEFI boot entry $guid rolled back successfully" -IsError
+                                    } else {
+                                        Write-LogMessage "UEFI boot entry $guid still exists after delete; rollback incomplete" -IsError
+                                        $rollbackOk = $false
+                                    }
+                                } else {
+                                    Write-LogMessage "bcdedit /delete failed for UEFI boot entry $guid (exit $($delProcess.ExitCode)); preserving entry" -IsError
+                                    $rollbackOk = $false
+                                }
+                            }
+                            if ($rollbackOk) {
+                                $script:firmwareBootNextGuid = $null
+                                $script:pendingBootNextGuid = $null
+                                $script:oneTimeBootSucceeded = $false
+                                Clear-UelliPendingEntryDeletion -Guid $guid | Out-Null
+                            } else {
+                                # Rollback failed - mark entry as needing recovery deletion.
+                                # Register refuses to overwrite a different unresolved GUID so
+                                # the ownership record of an earlier entry is never discarded.
+                                if (-not (Register-UelliPendingEntryDeletion -Guid $guid)) {
+                                    Write-LogMessage "Could not record pending deletion ownership for UEFI boot entry $guid; recovery metadata for that entry was not stored" -IsError
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Write-LogMessage "New UEFI boot entry created and set as the firmware default: $guid"
+                    $script:uefiBootReady = $true
+                    Clear-UelliPendingEntryDeletion -Guid $guid | Out-Null
+                }
             } else {
                 Write-LogMessage "Could not create UEFI boot entry automatically" -IsError
             }
@@ -1233,10 +2137,16 @@ function Configure-UelliBootEntry {
     }
 
     return [PSCustomObject]@{
-        Ready    = [bool]$script:uefiBootReady
-        UseRefind = $useRefindLocal
+        Ready                    = [bool]$script:uefiBootReady
+        UseRefind                = $useRefindLocal
+        PreviousDefault          = $previousDefault
+        PreviousBootSequence     = $previousBootSequence
+        OneTimeBoot              = [bool]$OneTimeBoot
+        OneTimeBootSucceeded     = [bool]$script:oneTimeBootSucceeded
+        BootNextGuid             = $script:firmwareBootNextGuid
     }
 }
+
 
 function Get-UelliBootStatusText {
     param([bool]$BootReady)
@@ -4166,6 +5076,10 @@ exit
         Write-LogMessage "Configuring UEFI boot priority..."
         Set-Status "Configuring UEFI boot priority..."
 
+        # Use one-time boot when auto-restart is enabled to preserve the user's
+        # existing Windows boot default. The one-time boot will be cleared on cancel.
+        $useOneTimeBoot = $autoRestartCheck.Checked
+
         try {
             $script:uefiBootReady = $false
 
@@ -4176,15 +5090,32 @@ exit
                 -BootDriveLetter $bootDeviceDrive.TrimEnd(':') `
                 -EfiPath "\EFI\BOOT\BOOTx64.EFI" `
                 -UseRefind:[$useRefind] `
-                -RefindDriveLetter $script:RefindPlusDriveLetter
+                -RefindDriveLetter $script:RefindPlusDriveLetter `
+                -OneTimeBoot:$useOneTimeBoot
 
             $script:uefiBootReady = [bool]$bootOutcome.Ready
             $useRefind = [bool]$bootOutcome.UseRefind
+
+            if (-not $script:uefiBootReady) {
+                # Configure-UelliBootEntry handles many failures internally and returns
+                # an unsuccessful result instead of throwing. Recover any firmware state
+                # it left behind here, otherwise the one-time BootNext request or the
+                # partially created firmware entry would stay pending forever.
+                $outcomeRecoveryOk = Invoke-UelliBootOutcomeRecovery -OneTimeBootRequested:$useOneTimeBoot
+                if (-not $outcomeRecoveryOk) {
+                    Write-LogMessage "Recovery after unsuccessful boot configuration completed with errors" -IsError
+                }
+            }
         }
         catch {
             $script:uefiBootReady = $false
             Write-LogMessage "Error configuring UEFI boot: $_" -IsError
             Write-LogMessage "You may need to set boot priority manually in UEFI/BIOS settings" -IsError
+            # The boot configuration may have written firmware state before failing.
+            $outcomeRecoveryOk = Invoke-UelliBootOutcomeRecovery -OneTimeBootRequested:$useOneTimeBoot
+            if (-not $outcomeRecoveryOk) {
+                Write-LogMessage "Recovery after failed boot configuration completed with errors" -IsError
+            }
         }
 
         # Success
@@ -4347,6 +5278,11 @@ exit
             } else {
                 Write-LogMessage "Restart cancelled by user"
                 Write-LogMessage "You can restart manually when ready"
+                # Clean up ULLI's one-time BootNext since restart was cancelled
+                $cleanupOk = Reset-UelliFirmwareBootNextState
+                if (-not $cleanupOk) {
+                    Write-LogMessage "Cancellation cleanup completed with errors" -IsError
+                }
             }
         } else {
             if ($autoRestartCheck.Checked -and -not $script:uefiBootReady) {
@@ -4365,6 +5301,13 @@ exit
         $script:uefiBootReady = $false
         Write-LogMessage "Installation error: $_" -IsError
         Set-Status "Installation failed!"
+        # Clean up ULLI's own firmware state on installation failure. BootNext cleanup
+        # and pending entry-deletion recovery are independent operations; a failure in
+        # one never clears the other's recovery metadata.
+        $cleanupOk = Invoke-UelliBootOutcomeRecovery -OneTimeBootRequested:($autoRestartCheck.Checked)
+        if (-not $cleanupOk) {
+            Write-LogMessage "Failure cleanup completed with errors" -IsError
+        }
     }
     finally {
         $script:IsRunning = $false
