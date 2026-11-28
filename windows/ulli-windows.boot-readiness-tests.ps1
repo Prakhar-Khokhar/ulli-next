@@ -344,6 +344,16 @@ $script:oldPath = $env:PATH
 $sep = [System.IO.Path]::PathSeparator
 $env:PATH = "$script:fakeBcdDir$sep$env:PATH"
 
+# Isolated, empty directory used by tests that need a command to be genuinely
+# unavailable. On Windows the real bcdedit.exe lives in System32, which is
+# always present on the original PATH. Restoring the original PATH therefore
+# still resolves the host's real BCDEdit; pointing PATH at an empty directory
+# makes the command unresolvable on both Unix and Windows without ever reaching
+# the host's BCDEdit.
+$script:isolatedEmptyPath = Join-Path $env:TEMP "ulli_isolated_empty_path"
+if (Test-Path $script:isolatedEmptyPath) { Remove-Item $script:isolatedEmptyPath -Recurse -Force }
+New-Item -ItemType Directory -Path $script:isolatedEmptyPath -Force | Out-Null
+
 # ---------- Fake BCDEdit resolution safety ----------
 # The test suite must never be able to fall through to the host's real BCDEdit.
 # Verify that BOTH command names resolve into the fake directory and abort the
@@ -1152,11 +1162,17 @@ path \\EFI\\BOOT\\BOOTx64.EFI
 
 Run-Test "Set-FirmwareDefault: thrown exception (bcdedit unavailable) returns false" {
     Reset-Mocks
-    # Temporarily remove the fake bcdedit from PATH so Start-Process throws;
-    # Set-FirmwareDefault must catch it and return false (never leave readiness true).
-    $env:PATH = $script:oldPath
-    $result = Set-FirmwareDefault -Guid '{11111111-1111-1111-1111-111111111111}'
-    $env:PATH = "$script:fakeBcdDir$sep$env:PATH"
+    # Point PATH at an isolated empty directory so `bcdedit.exe` does not resolve;
+    # Set-FirmwareDefault must catch the failure and return false (never leave
+    # readiness true). Restoring the original PATH is insufficient on Windows
+    # because the real bcdedit.exe lives in System32 and would be launched.
+    $savedPath = $env:PATH
+    $env:PATH = $script:isolatedEmptyPath
+    try {
+        $result = Set-FirmwareDefault -Guid '{11111111-1111-1111-1111-111111111111}'
+    } finally {
+        $env:PATH = $savedPath
+    }
     Assert-True ($result -eq $false) "expected false when bcdedit throws, got $result"
 }
 
@@ -1335,15 +1351,18 @@ description Windows Boot Manager
 
 Run-Test "Get-FirmwareEntriesFromBcdedit: bcdedit unavailable returns empty" {
     Reset-Mocks
-    # Hide the fake bcdedit so `bcdedit` is not found; the parser must fail
-    # safely and return an empty list rather than throw.
-    $env:PATH = $script:oldPath
+    # Point PATH at an isolated empty directory so `bcdedit` is genuinely not
+    # found; the parser must fail safely and return an empty list rather than
+    # throw. Restoring the original PATH is insufficient on Windows because the
+    # real bcdedit.exe lives in System32 and would be enumerated instead.
+    $savedPath = $env:PATH
+    $env:PATH = $script:isolatedEmptyPath
     try {
         $entries = @(Get-FirmwareEntriesFromBcdedit)
         Assert-True ($entries.Count -eq 0) "expected empty when bcdedit is unavailable, got $($entries.Count)"
         Assert-LogContains "Failed to enumerate firmware boot entries" -IsError
     } finally {
-        $env:PATH = "$script:fakeBcdDir$sep$env:PATH"
+        $env:PATH = $savedPath
     }
 }
 
